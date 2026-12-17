@@ -12,6 +12,9 @@ pub const c = @cImport({
     @cInclude("unistd.h"); // getuid()
     @cInclude("sys/types.h"); // struct passwd
     @cInclude("pwd.h"); // getpwnam(), getpwuid()
+    @cInclude("stdlib.h"); // setenv()
+    @cInclude("termios.h"); // tcgetattr(), for querying the terminal
+    @cInclude("signal.h"); // signal(), raise()
     if (@import("builtin").os.tag == .linux) {
         @cInclude("sys/vfs.h"); // statfs()
     }

@@ -18,6 +18,8 @@ const browser = @import("browser.zig");
 const delete = @import("delete.zig");
 const util = @import("util.zig");
 const exclude = @import("exclude.zig");
+const git = @import("git.zig");
+const deps = @import("deps.zig");
 const c = @import("c.zig").c;
 
 test "imports" {
@@ -35,6 +37,8 @@ test "imports" {
     _ = delete;
     _ = util;
     _ = exclude;
+    _ = git;
+    _ = deps;
 }
 
 // "Custom" allocator that wraps the libc allocator and calls ui.oom() on error.
@@ -114,6 +118,8 @@ pub const config = struct {
     pub var confirm_delete: bool = true;
     pub var ignore_delete_errors: bool = false;
     pub var delete_command: [:0]const u8 = "";
+    pub var git: bool = true;
+    pub var deps: bool = true;
 };
 
 pub var state: enum { scan, browse, refresh, shell, delete } = .scan;
@@ -310,6 +316,10 @@ fn argConfig(args: *Args, opt: Args.Option, infile: bool) !void {
     else if (opt.is("--confirm-delete")) config.confirm_delete = true
     else if (opt.is("--no-confirm-delete")) config.confirm_delete = false
     else if (opt.is("--delete-command")) config.delete_command = allocator.dupeZ(u8, try args.arg()) catch unreachable
+    else if (opt.is("--git")) config.git = true
+    else if (opt.is("--no-git")) config.git = false
+    else if (opt.is("--deps")) config.deps = true
+    else if (opt.is("--no-deps")) config.deps = false
     else if (opt.is("--color")) {
         const val = try args.arg();
         if (std.mem.eql(u8, val, "off")) config.ui_color = .off
@@ -426,6 +436,8 @@ fn help() noreturn {
     \\  --no-confirm-delete        Don't ask confirmation before deletion
     \\  --delete-command CMD       Command to run for file deletion
     \\  --color SCHEME             off / dark / dark-bg
+    \\  --no-git                   Don't check git repositories while browsing
+    \\  --no-deps                  Don't detect dependency and build directories
     \\
     \\Refer to `man ncdu` for more information.
     \\
@@ -601,6 +613,8 @@ pub fn main() void {
                     while (state == .refresh) handleEvent(true, true);
                 };
                 state = .browse;
+                git.invalidateAll();
+                deps.invalidate();
                 browser.loadDir(0);
             },
             .shell => {
@@ -609,9 +623,13 @@ pub fn main() void {
                 defer env.deinit();
                 ui.runCmd(&.{shell}, browser.dir_path, &env, false);
                 state = .browse;
+                // Whatever was done in the shell may have changed repositories.
+                git.invalidateAll();
             },
             .delete => {
                 const next = delete.delete();
+                git.invalidateAll();
+                deps.invalidate();
                 if (state != .refresh) {
                     state = .browse;
                     browser.loadDir(if (next) |n| n.nameHash() else 0);

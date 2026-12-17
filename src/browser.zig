@@ -11,6 +11,8 @@ const delete = @import("delete.zig");
 const ui = @import("ui.zig");
 const c = @import("c.zig").c;
 const util = @import("util.zig");
+const gitc = @import("git.zig");
+const deps = @import("deps.zig");
 
 // Currently opened directory.
 pub var dir_parent: *model.Dir = undefined;
@@ -29,6 +31,7 @@ var dir_items: std.ArrayListUnmanaged(?*model.Entry) = .empty;
 var dir_max_blocks: u64 = 0;
 var dir_max_size: u64 = 0;
 var dir_has_shared: bool = false;
+var dir_has_deps: bool = false;
 var dir_loading: u64 = 0;
 
 // Index into dir_items that is currently selected.
@@ -138,12 +141,15 @@ pub fn loadDir(next_sel: u64) void {
     // causes the screen to flicker a bit when the loading indicator is drawn.
     // Should we keep the old listing around?
     main.event_delay_timer.reset();
+    gitc.setDir(dir_path);
+    deps.ensure();
     _ = dir_alloc.reset(.free_all);
     dir_items.shrinkRetainingCapacity(0);
     dir_refs.shrinkRetainingCapacity(0);
     dir_max_size = 1;
     dir_max_blocks = 1;
     dir_has_shared = false;
+    dir_has_deps = false;
 
     if (dir_parents.items.len > 1)
         dir_items.append(main.allocator, null) catch unreachable;
@@ -167,6 +173,7 @@ pub fn loadDir(next_sel: u64) void {
             dir_items.append(main.allocator, e) catch unreachable;
             if (e.dir()) |d| {
                 if (d.shared_blocks > 0 or d.shared_size > 0) dir_has_shared = true;
+                if (deps.ruleOf(d) != null or deps.insideOf(d) != null) dir_has_deps = true;
                 if (main.config.binreader) dir_refs.append(main.allocator, .{ .ptr = d, .ref = ref.ref }) catch unreachable;
             }
         }
@@ -229,6 +236,63 @@ fn enterParent() void {
     dir_path = newpath;
 }
 
+
+// Git status of a directory in the current listing, if it is (or may be) a
+// repository. Schedules a check when needed.
+fn entryRepo(e: *model.Entry) ?*const gitc.Status {
+    if (e.pack.etype != .dir or std.mem.eql(u8, e.name(), ".git")) return null;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = gitc.joinPath(&buf, dir_path, e.name()) orelse return null;
+    const st = gitc.get(p) orelse return null;
+    return if (st.kind == .not_repo) null else st;
+}
+
+// Draws (or, with draw_it = false, only measures) a one-line summary of the
+// repository the browsed directory is in.
+fn gitSummary(draw_it: bool) u32 {
+    const st = gitc.current() orelse return 0;
+    const P = struct {
+        draw: bool,
+        width: u32 = 0,
+        first: bool = true,
+        fn put(self: *@This(), s: ui.Style, text: [:0]const u8) void {
+            if (self.draw) {
+                ui.style(s);
+                ui.addstr(text);
+            }
+            self.width += @intCast(text.len);
+        }
+        fn part(self: *@This(), s: ui.Style, comptime fmt: []const u8, args: anytype) void {
+            var buf: [64]u8 = undefined;
+            self.put(.default, if (self.first) " " else ", ");
+            self.first = false;
+            self.put(s, std.fmt.bufPrintZ(&buf, fmt, args) catch return);
+        }
+    };
+    var p = P{ .draw = draw_it };
+    p.put(.default, "git:");
+    switch (st.kind) {
+        .not_repo => return 0,
+        .pending => p.put(.default, " checking..."),
+        .err => p.part(.git_dirty, "error", .{}),
+        .repo => {
+            var bbuf: [128]u8 = undefined;
+            const branch = if (st.branch) |b| std.fmt.bufPrintZ(&bbuf, "{s}", .{b}) catch "?" else "(detached)";
+            p.put(.bold, ui.shorten(ui.toUtf8(branch), 24));
+            if (st.changed > 0) p.part(.git_dirty, "{d} changed", .{st.changed});
+            if (st.untracked > 0) p.part(.git_dirty, "{d} untracked", .{st.untracked});
+            const unpushed = @max(st.ahead, st.unpushed);
+            if (unpushed >= gitc.unpushed_cap) p.part(.git_ahead, "{d}+ unpushed", .{gitc.unpushed_cap})
+            else if (unpushed > 0) p.part(.git_ahead, "{d} unpushed", .{unpushed});
+            if (st.stashes > 0) p.part(.git_ahead, "{d} stashed", .{st.stashes});
+            if (!st.unsaved()) p.part(.git_clean, "clean", .{});
+            if (!st.has_remote) p.part(.default, "no remote", .{})
+            else if (st.branch != null and st.upstream == null) p.part(.default, "no upstream", .{});
+            if (st.behind > 0) p.part(.default, "{d} behind", .{st.behind});
+        },
+    }
+    return p.width;
+}
 
 const Row = struct {
     row: u32,
@@ -372,6 +436,62 @@ const Row = struct {
         ui.addstr("                 no mtime");
     }
 
+    // Deps column: which kind of dependency directory an entry is, or how much
+    // of it consists of dependency directories.
+    fn depsCol(self: *Self) void {
+        if (!dir_has_deps) return;
+        const width: u32 = if (main.config.si) 13 else 14;
+        if (self.col + width + 30 > ui.cols) return;
+        defer self.col += width + 1;
+        const d = (self.item orelse return).dir() orelse return;
+        ui.move(self.row, self.col);
+        if (deps.ruleOf(d)) |r| {
+            self.bg.fg(.deps);
+            ui.addstr(r.tag);
+        } else if (deps.insideOf(d)) |s| {
+            const total = if (main.config.show_blocks) d.entry.pack.blocks else d.entry.size;
+            const pct = @min(100, s.shown() * 100 / @max(1, total));
+            const sz = ui.FmtSize.fmt(if (main.config.show_blocks) util.blocksToSize(s.blocks) else s.size);
+            self.bg.fg(.deps);
+            ui.addprint("{d:>3}% {s}{s}", .{ pct, sz.num(), sz.unit });
+        }
+    }
+
+    // Git column: status of repositories, and uncommitted changes of entries
+    // inside the repository that is being browsed.
+    fn gitStatus(self: *Self) void {
+        if (!gitc.enabled() or self.col + 24 > ui.cols) return;
+        defer self.col += 4;
+        const item = self.item orelse return;
+        ui.move(self.row, self.col);
+        if (entryRepo(item)) |st| {
+            switch (st.kind) {
+                .not_repo => unreachable,
+                .pending => {
+                    self.bg.fg(.default);
+                    ui.addstr("...");
+                },
+                .err => {
+                    self.bg.fg(.git_dirty);
+                    ui.addstr("err");
+                },
+                .repo => if (!st.unsaved()) {
+                    self.bg.fg(.git_clean);
+                    ui.addch('=');
+                } else {
+                    self.bg.fg(.git_dirty);
+                    ui.addch(if (st.changed > 0) '*' else if (st.untracked > 0) '?' else ' ');
+                    self.bg.fg(.git_ahead);
+                    ui.addch(if (st.unpushedWork()) '>' else ' ');
+                    ui.addch(if (st.stashes > 0) '$' else ' ');
+                },
+            }
+        } else if (gitc.childChange(item.name())) |ch| {
+            self.bg.fg(.git_dirty);
+            ui.addch(if (ch == .tracked) '*' else '?');
+        }
+    }
+
     fn name(self: *Self) void {
         ui.move(self.row, self.col);
         if (self.item) |i| {
@@ -395,11 +515,13 @@ const Row = struct {
         self.graph();
         self.items();
         self.mtime();
+        self.depsCol();
+        self.gitStatus();
         self.name();
     }
 };
 
-var state: enum { main, quit, help, info } = .main;
+var state: enum { main, quit, help, info, clean } = .main;
 var message: ?[]const [:0]const u8 = null;
 
 const quit = struct {
@@ -518,6 +640,91 @@ const info = struct {
         }
     }
 
+    fn gitRows(e: *model.Entry) u32 {
+        if (!gitc.enabled()) return 0;
+        if (entryRepo(e)) |st| return switch (st.kind) {
+            .repo => 3 + @as(u32, @intFromBool(st.stashes > 0)),
+            else => 1,
+        };
+        return if (gitc.childChange(e.name()) != null) 1 else 0;
+    }
+
+    fn gitLine(box: ui.Box, row: *u32, cols: u32, label: [:0]const u8, s: ui.Style, comptime fmt: []const u8, args: anytype) void {
+        var buf: [256]u8 = undefined;
+        box.move(row.*, 3);
+        ui.style(.bold);
+        ui.addstr(label);
+        ui.style(s);
+        ui.addstr(ui.shorten(ui.toUtf8(std.fmt.bufPrintZ(&buf, fmt, args) catch "..."), cols -| 20));
+        row.* += 1;
+    }
+
+    fn drawGit(box: ui.Box, row: *u32, cols: u32, e: *model.Entry) void {
+        if (!gitc.enabled()) return;
+        const st = entryRepo(e) orelse {
+            if (gitc.childChange(e.name())) |ch|
+                gitLine(box, row, cols, "          Git: ", .git_dirty, "{s}", .{
+                    if (ch == .tracked) "uncommitted changes" else "untracked, not in git" });
+            return;
+        };
+        switch (st.kind) {
+            .not_repo => unreachable,
+            .pending => gitLine(box, row, cols, "          Git: ", .default, "checking...", .{}),
+            .err => gitLine(box, row, cols, "          Git: ", .git_dirty, "{s}", .{ st.err orelse "error" }),
+            .repo => {
+                if (st.branch) |b| {
+                    if (st.upstream) |u| {
+                        if (st.behind > 0) gitLine(box, row, cols, "          Git: ", .default, "{s} -> {s} (behind {d})", .{ b, u, st.behind })
+                        else gitLine(box, row, cols, "          Git: ", .default, "{s} -> {s}", .{ b, u });
+                    } else gitLine(box, row, cols, "          Git: ", .default, "{s}, no upstream", .{b});
+                } else gitLine(box, row, cols, "          Git: ", .default, "detached HEAD", .{});
+
+                if (!st.uncommitted())
+                    gitLine(box, row, cols, "      Changes: ", .git_clean, "none", .{})
+                else if (st.conflicts > 0)
+                    gitLine(box, row, cols, "      Changes: ", .git_dirty, "{d} changed ({d} staged, {d} conflicts), {d} untracked", .{ st.changed, st.staged, st.conflicts, st.untracked })
+                else
+                    gitLine(box, row, cols, "      Changes: ", .git_dirty, "{d} changed ({d} staged), {d} untracked", .{ st.changed, st.staged, st.untracked });
+
+                const cap: []const u8 = if (st.unpushed >= gitc.unpushed_cap) "+" else "";
+                if (!st.has_remote)
+                    (if (st.unpushed > 0)
+                        gitLine(box, row, cols, "     Unpushed: ", .git_ahead, "{d}{s} commits, no remote", .{ st.unpushed, cap })
+                    else
+                        gitLine(box, row, cols, "     Unpushed: ", .default, "no commits, no remote", .{}))
+                else if (!st.unpushedWork())
+                    gitLine(box, row, cols, "     Unpushed: ", .git_clean, "none", .{})
+                else if (st.upstream != null)
+                    gitLine(box, row, cols, "     Unpushed: ", .git_ahead, "{d} ahead of upstream, {d}{s} not on any remote", .{ st.ahead, st.unpushed, cap })
+                else
+                    gitLine(box, row, cols, "     Unpushed: ", .git_ahead, "{d}{s} commits not on any remote", .{ st.unpushed, cap });
+
+                if (st.stashes > 0)
+                    gitLine(box, row, cols, "        Stash: ", .git_ahead, "{d} entr{s}", .{ st.stashes, if (st.stashes == 1) "y" else "ies" });
+            },
+        }
+    }
+
+    fn depsRows(e: *model.Entry) u32 {
+        const d = e.dir() orelse return 0;
+        if (deps.ruleOf(d) != null) return 2;
+        return if (deps.insideOf(d) != null) 1 else 0;
+    }
+
+    fn drawDeps(box: ui.Box, row: *u32, cols: u32, e: *model.Entry) void {
+        const d = e.dir() orelse return;
+        if (deps.ruleOf(d)) |r| {
+            gitLine(box, row, cols, "         Deps: ", .deps, "{s}", .{r.what});
+            gitLine(box, row, cols, "   Regenerate: ", .default, "{s}", .{r.regen});
+        } else if (deps.insideOf(d)) |s| {
+            const total = if (main.config.show_blocks) d.entry.pack.blocks else d.entry.size;
+            const sz = ui.FmtSize.fmt(if (main.config.show_blocks) util.blocksToSize(s.blocks) else s.size);
+            gitLine(box, row, cols, "  Deps inside: ", .deps, "{s}{s} ({d}%) in {d} director{s}, see D", .{
+                std.mem.trimLeft(u8, sz.num(), " "), sz.unit, @min(100, s.shown() * 100 / @max(1, total)),
+                s.count, if (s.count == 1) "y" else "ies" });
+        }
+    }
+
     fn drawInfo(box: ui.Box, row: *u32, cols: u32, e: *model.Entry) void {
         // Name
         box.move(row.*, 3);
@@ -599,6 +806,9 @@ const info = struct {
             ui.addstr(std.fmt.bufPrintZ(&buf, "{}", .{ l.ino }) catch unreachable);
             row.* += 1;
         }
+
+        drawDeps(box, row, cols, e);
+        drawGit(box, row, cols, e);
     }
 
     fn draw() void {
@@ -615,7 +825,9 @@ const info = struct {
             + (if (e.dir()) |d| 1 // sub items
                     + (if (d.shared_size > 0) @as(u32, 2) else 0)
                     + (if (d.shared_blocks > 0) @as(u32, 2) else 0)
-                else 0);
+                else 0)
+            + depsRows(e)
+            + gitRows(e);
         const cols = 60; // TODO: dynamic width?
         const box = ui.Box.create(rows, cols, "Item info");
         var row: u32 = 2;
@@ -671,6 +883,132 @@ const info = struct {
     }
 };
 
+// Review and delete the dependency directories in or at an item.
+const clean = struct {
+    var arena = std.heap.ArenaAllocator.init(main.allocator);
+    var items: std.ArrayListUnmanaged(deps.Candidate) = .empty;
+    var target: *model.Entry = undefined;
+    var idx: usize = 0;
+    var top: usize = 0;
+
+    fn open(e: *model.Entry) void {
+        _ = arena.reset(.free_all);
+        items = .empty;
+        idx = 0;
+        top = 0;
+        target = e;
+        deps.collect(arena.allocator(), if (e == &dir_parent.entry) dir_parent.parent orelse dir_parent else dir_parent, e, &items);
+        if (items.items.len == 0) {
+            message = &.{"No dependency, build or cache directories found here."};
+            return;
+        }
+        state = .clean;
+    }
+
+    fn listRows() u32 {
+        return @max(1, @min(@as(u32, @intCast(@min(items.items.len, 1000))), ui.rows -| 11));
+    }
+
+    fn totals() struct { n: usize, size: u64 } {
+        var n: usize = 0;
+        var size: u64 = 0;
+        for (items.items) |*it| if (it.selected) {
+            n += 1;
+            size +|= it.sizes().shown();
+        };
+        return .{ .n = n, .size = if (main.config.show_blocks) util.blocksToSize(size) else size };
+    }
+
+    fn draw() void {
+        const rows = listRows();
+        const width: u32 = @max(60, @min(ui.cols -| 4, 110));
+        const box = ui.Box.create(rows + 7, width, "Clean dependencies");
+
+        box.move(1, 2);
+        ui.style(.bold);
+        ui.addstr("In: ");
+        ui.style(.dir);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sep: []const u8 = if (dir_path.len > 0 and dir_path[dir_path.len-1] == '/') "" else "/";
+        const where: [:0]const u8 = if (target == &dir_parent.entry) dir_path
+            else std.fmt.bufPrintZ(&buf, "{s}{s}{s}", .{ dir_path, sep, target.name() }) catch target.name();
+        ui.addstr(ui.shorten(ui.toUtf8(where), width -| 9));
+
+        if (idx < top) top = idx;
+        if (idx >= top + rows) top = idx - rows + 1;
+        const size_w: u32 = if (main.config.si) 8 else 9;
+        for (0..rows) |i| {
+            const n = top + i;
+            if (n >= items.items.len) break;
+            const it = &items.items[n];
+            const bg: ui.Bg = if (n == idx) .sel else .default;
+            box.move(@intCast(3 + i), 2);
+            bg.fg(.default);
+            ui.hline(' ', width -| 4);
+            ui.addstr(if (it.selected) "[x] " else "[ ] ");
+            ui.addsize(bg, if (main.config.show_blocks) util.blocksToSize(it.entry.pack.blocks) else it.entry.size);
+            box.move(@intCast(3 + i), 2 + 4 + size_w + 2);
+            bg.fg(.deps);
+            ui.addstr(deps.rules[it.rule].tag);
+            box.move(@intCast(3 + i), 2 + 4 + size_w + 2 + 14);
+            bg.fg(.dir);
+            ui.addstr(ui.shorten(ui.toUtf8(it.path), width -| (4 + 4 + size_w + 2 + 14)));
+        }
+        ui.style(.default);
+
+        const t = totals();
+        box.move(rows + 4, 2);
+        ui.addprint("{d} of {d} selected, ", .{ t.n, items.items.len });
+        ui.addsize(.default, t.size);
+        if (items.items.len > rows) {
+            box.move(rows + 4, width -| 14);
+            ui.addprint("{d:>4}/{d}", .{ idx + 1, items.items.len });
+        }
+        box.move(rows + 5, 2);
+        const keys = [_][2][:0]const u8{ .{ "space", " toggle  " }, .{ "a", " all/none  " }, .{ "enter", " delete selected  " }, .{ "q", " cancel" } };
+        for (keys) |k| {
+            ui.style(.key);
+            ui.addstr(k[0]);
+            ui.style(.default);
+            ui.addstr(k[1]);
+        }
+    }
+
+    fn keyInput(ch: i32) void {
+        if (keyInputSelection(ch, &idx, items.items.len, listRows())) return;
+        switch (ch) {
+            ' ' => {
+                items.items[idx].selected = !items.items[idx].selected;
+                if (idx + 1 < items.items.len) idx += 1;
+            },
+            'a' => {
+                const all = totals().n == items.items.len;
+                for (items.items) |*it| it.selected = !all;
+            },
+            10 => {
+                var targets: std.ArrayListUnmanaged(delete.Target) = .empty;
+                defer targets.deinit(main.allocator);
+                var total: u64 = 0;
+                for (items.items) |*it| if (it.selected) {
+                    targets.append(main.allocator, .{ .parent = it.parent, .entry = it.entry }) catch unreachable;
+                    total +|= it.sizes().shown();
+                };
+                if (targets.items.len == 0) return;
+                if (main.config.show_blocks) total = util.blocksToSize(total);
+                const next =
+                    if (cursor_idx+1 < dir_items.items.len) dir_items.items[cursor_idx+1]
+                    else if (cursor_idx == 0) null
+                    else dir_items.items[cursor_idx-1];
+                state = .main;
+                main.state = .delete;
+                delete.setupMulti(targets.items, target, next, total);
+            },
+            'q', 'D', 27 => state = .main,
+            else => {},
+        }
+    }
+};
+
 const help = struct {
     const keys = [_][:0]const u8{
               "up, k", "Move cursor up",
@@ -692,6 +1030,8 @@ const help = struct {
                   "i", "Show information about selected item",
                   "r", "Recalculate the current directory",
                   "b", "Spawn shell in current directory",
+                  "D", "Clean dependency/build dirs in selected item",
+                  "G", "Re-check git status of repositories",
                   "q", "Quit ncdu"
     };
     const keylines = 10;
@@ -716,7 +1056,17 @@ const help = struct {
          0b11001100111110011111100111111,
     };
 
-    var tab: enum { keys, flags, about } = .keys;
+    const git_marks = [_][:0]const u8{
+        "=",   "Repository with nothing that exists only here",
+        "*",   "Uncommitted changes (in or below this entry)",
+        "?",   "Untracked files only",
+        " >",  "Commits that are not on any remote",
+        "  $", "Stashed changes",
+        "...", "Being checked",
+        "err", "Git failed, see item info (i)",
+    };
+
+    var tab: enum { keys, flags, about, git, deps } = .keys;
     var offset: u32 = 0;
 
     fn drawKeys(box: ui.Box) void {
@@ -740,7 +1090,7 @@ const help = struct {
     fn drawFlags(box: ui.Box) void {
         box.move(2, 3);
         ui.style(.bold);
-        ui.addstr("X  [size] [graph] [file or directory]");
+        ui.addstr("X  [size] [graph] [git] [file or directory]");
         box.move(3, 4);
         ui.style(.default);
         ui.addstr("The X is only present in the following cases:");
@@ -753,6 +1103,54 @@ const help = struct {
             ui.addch(' ');
             ui.addstr(flags[i+1]);
         }
+    }
+
+    fn drawGit(box: ui.Box) void {
+        box.move(2, 3);
+        ui.style(.bold);
+        ui.addstr("Git column, for repositories and their contents:");
+        var i: u32 = 0;
+        while (i < git_marks.len) : (i += 2) {
+            box.move(i/2+4, 4);
+            ui.style(.git_dirty);
+            ui.addstr(git_marks[i]);
+            box.move(i/2+4, 9);
+            ui.style(.default);
+            ui.addstr(git_marks[i+1]);
+        }
+        box.move(11, 3);
+        ui.addstr("Checked in the background while you browse, never");
+        box.move(12, 3);
+        ui.addstr("during the scan. Press ");
+        ui.style(.key);
+        ui.addch('G');
+        ui.style(.default);
+        ui.addstr(" to re-check.");
+    }
+
+    fn drawDepsHelp(box: ui.Box) void {
+        const lines = [_][:0]const u8{
+            "Directories that tools can regenerate are recognized by",
+            "their name and the project files around them, e.g.:",
+            "",
+            "  Elixir/Erlang/Gleam: deps, _build, build, .elixir_ls",
+            "  Node: node_modules, .next, .svelte-kit, .turbo, ...",
+            "  Python: virtualenvs, __pycache__, .tox, .mypy_cache",
+            "  Rust, Go, JVM, .NET, Swift, Haskell, OCaml, Zig,",
+            "  Dart, Ruby, PHP, Elm, Terraform, CMake, caches.",
+            "",
+            "The deps column shows which kind a directory is, or how",
+        };
+        for (lines, 0..) |l, i| {
+            box.move(@intCast(2 + i), 3);
+            ui.addstr(l);
+        }
+        box.move(12, 3);
+        ui.addstr("much of it is deps. ");
+        ui.style(.key);
+        ui.addch('D');
+        ui.style(.default);
+        ui.addstr(" reviews and cleans them.");
     }
 
     fn drawAbout(box: ui.Box) void {
@@ -777,9 +1175,11 @@ const help = struct {
 
     fn draw() void {
         const box = ui.Box.create(15, 60, "ncdu help");
-        box.tab(30, tab == .keys, 1, "Keys");
-        box.tab(39, tab == .flags, 2, "Format");
-        box.tab(50, tab == .about, 3, "About");
+        box.tab(16, tab == .keys, 1, "Keys");
+        box.tab(24, tab == .flags, 2, "Format");
+        box.tab(34, tab == .about, 3, "About");
+        box.tab(43, tab == .git, 4, "Git");
+        box.tab(50, tab == .deps, 5, "Deps");
 
         box.move(13, 42);
         ui.addstr("Press ");
@@ -792,6 +1192,8 @@ const help = struct {
             .keys => drawKeys(box),
             .flags => drawFlags(box),
             .about => drawAbout(box),
+            .git => drawGit(box),
+            .deps => drawDepsHelp(box),
         }
     }
 
@@ -802,8 +1204,10 @@ const help = struct {
             '1' => tab = .keys,
             '2' => tab = .flags,
             '3' => tab = .about,
-            'h', c.KEY_LEFT => tab = if (tab == .about) .flags else .keys,
-            'l', c.KEY_RIGHT => tab = if (tab == .keys) .flags else .about,
+            '4' => tab = .git,
+            '5' => tab = .deps,
+            'h', c.KEY_LEFT => tab = switch (tab) { .deps => .git, .git => .about, .about => .flags, else => .keys },
+            'l', c.KEY_RIGHT => tab = switch (tab) { .keys => .flags, .flags => .about, .about => .git, else => .deps },
             'j', ' ', c.KEY_DOWN, c.KEY_NPAGE => {
                 const max = switch (tab) {
                     .keys => keys.len/2 - keylines,
@@ -839,15 +1243,26 @@ pub fn draw() void {
         ui.addstr("[readonly]");
     }
 
+    _ = gitc.poll();
+    const git_w = gitSummary(false);
+    const git_shown = git_w > 0 and git_w + 24 < ui.cols;
+
     ui.style(.default);
     ui.move(1,0);
     ui.hline('-', ui.cols);
     ui.move(1,3);
     ui.addch(' ');
     ui.style(.dir);
-    ui.addstr(ui.shorten(ui.toUtf8(dir_path), ui.cols -| 5));
+    ui.addstr(ui.shorten(ui.toUtf8(dir_path), ui.cols -| 5 -| (if (git_shown) git_w + 4 else 0)));
     ui.style(.default);
     ui.addch(' ');
+    if (git_shown) {
+        ui.move(1, ui.cols - git_w - 4);
+        ui.addch(' ');
+        _ = gitSummary(true);
+        ui.style(.default);
+        ui.addch(' ');
+    }
 
     const numrows = ui.rows -| 3;
     if (cursor_idx < current_view.top) current_view.top = cursor_idx;
@@ -885,6 +1300,19 @@ pub fn draw() void {
         ui.addsize(.hd, dir_parent.entry.size);
         ui.addstr("   Items: ");
         ui.addnum(.hd, dir_parent.items);
+        if (deps.enclosing(dir_parent)) |r| {
+            if (c.getcurx(c.stdscr) + 20 < ui.cols) {
+                ui.addstr("   In ");
+                ui.addstr(r.tag);
+            }
+        } else if (deps.insideOf(dir_parent)) |s| {
+            const total = if (main.config.show_blocks) dir_parent.entry.pack.blocks else dir_parent.entry.size;
+            if (c.getcurx(c.stdscr) + 24 < ui.cols) {
+                ui.addstr("   Deps: ");
+                ui.addsize(.hd, if (main.config.show_blocks) util.blocksToSize(s.blocks) else s.size);
+                ui.addprint(" ({d}%)", .{ @min(100, s.shown() * 100 / @max(1, total)) });
+            }
+        }
     }
 
     switch (state) {
@@ -892,6 +1320,7 @@ pub fn draw() void {
         .quit => quit.draw(),
         .help => help.draw(),
         .info => info.draw(),
+        .clean => clean.draw(),
     }
     if (message) |m| {
         const box = ui.Box.create(@intCast(m.len + 5), 60, "Message");
@@ -947,6 +1376,7 @@ pub fn keyInput(ch: i32) void {
         .quit => return quit.keyInput(ch),
         .help => return help.keyInput(ch),
         .info => if (info.keyInput(ch)) return,
+        .clean => return clean.keyInput(ch),
     }
 
     switch (ch) {
@@ -965,6 +1395,30 @@ pub fn keyInput(ch: i32) void {
                 sink.global.sink = .mem;
                 mem_sink.global.root = dir_parent;
             }
+        },
+        'D' => {
+            if (dir_items.items.len == 0) {
+            } else if (main.config.binreader)
+                message = &.{"Dependency detection is not available when reading from file."}
+            else if (!deps.enabled())
+                message = &.{"Dependency detection is disabled.", "Re-run without --no-deps to enable it."}
+            else if (!main.config.can_delete.? and main.config.imported)
+                message = &.{"File deletion is disabled.", "Re-run with --enable-delete to enable this option."}
+            else if (!main.config.can_delete.?)
+                message = &.{"File deletion is disabled."}
+            else if (dir_items.items[cursor_idx]) |e|
+                clean.open(e)
+            else if (deps.enclosing(dir_parent) != null)
+                message = &.{"This directory is inside a dependency directory,", "go up to clean it."}
+            else
+                clean.open(&dir_parent.entry);
+        },
+        'G' => {
+            if (!gitc.enabled())
+                message = if (main.config.imported) &.{"Git status is not available for imported data."}
+                          else &.{"Git status is disabled.", "Re-run without --no-git to enable it."}
+            else
+                gitc.invalidateAll();
         },
         'b' => {
             if (!main.config.can_shell.?)

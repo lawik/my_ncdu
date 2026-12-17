@@ -6,6 +6,7 @@
 const std = @import("std");
 const main = @import("main.zig");
 const util = @import("util.zig");
+const git = @import("git.zig");
 const c = @import("c.zig").c;
 
 pub var inited: bool = false;
@@ -277,6 +278,30 @@ const styles = [_]StyleDef{
         .off    = .{ .fg = -1,              .bg = -1,             .attr = c.A_REVERSE },
         .dark   = .{ .fg = c.COLOR_MAGENTA, .bg = c.COLOR_GREEN,  .attr = 0 },
         .darkbg = .{ .fg = c.COLOR_MAGENTA, .bg = c.COLOR_GREEN,  .attr = 0 } },
+    .{  .name   = "git_dirty",
+        .off    = .{ .fg = -1,              .bg = -1,             .attr = c.A_BOLD },
+        .dark   = .{ .fg = c.COLOR_RED,     .bg = -1,             .attr = c.A_BOLD },
+        .darkbg = .{ .fg = c.COLOR_RED,     .bg = c.COLOR_BLACK,  .attr = c.A_BOLD } },
+    .{  .name   = "git_dirty_sel",
+        .off    = .{ .fg = -1,              .bg = -1,             .attr = c.A_BOLD|c.A_REVERSE },
+        .dark   = .{ .fg = c.COLOR_RED,     .bg = c.COLOR_GREEN,  .attr = c.A_BOLD },
+        .darkbg = .{ .fg = c.COLOR_RED,     .bg = c.COLOR_GREEN,  .attr = c.A_BOLD } },
+    .{  .name   = "git_ahead",
+        .off    = .{ .fg = -1,              .bg = -1,             .attr = c.A_BOLD },
+        .dark   = .{ .fg = c.COLOR_YELLOW,  .bg = -1,             .attr = c.A_BOLD },
+        .darkbg = .{ .fg = c.COLOR_YELLOW,  .bg = c.COLOR_BLACK,  .attr = c.A_BOLD } },
+    .{  .name   = "git_ahead_sel",
+        .off    = .{ .fg = -1,              .bg = -1,             .attr = c.A_BOLD|c.A_REVERSE },
+        .dark   = .{ .fg = c.COLOR_YELLOW,  .bg = c.COLOR_GREEN,  .attr = c.A_BOLD },
+        .darkbg = .{ .fg = c.COLOR_YELLOW,  .bg = c.COLOR_GREEN,  .attr = c.A_BOLD } },
+    .{  .name   = "git_clean",
+        .off    = .{ .fg = -1,              .bg = -1,             .attr = 0 },
+        .dark   = .{ .fg = c.COLOR_GREEN,   .bg = -1,             .attr = 0 },
+        .darkbg = .{ .fg = c.COLOR_GREEN,   .bg = c.COLOR_BLACK,  .attr = 0 } },
+    .{  .name   = "deps",
+        .off    = .{ .fg = -1,              .bg = -1,             .attr = 0 },
+        .dark   = .{ .fg = c.COLOR_CYAN,    .bg = -1,             .attr = 0 },
+        .darkbg = .{ .fg = c.COLOR_CYAN,    .bg = c.COLOR_BLACK,  .attr = 0 } },
 };
 
 pub const Style = lbl: {
@@ -320,6 +345,10 @@ pub const Bg = enum {
                     .dir => Style.dir_sel,
                     .flag => Style.flag_sel,
                     .graph => Style.graph_sel,
+                    .git_dirty => Style.git_dirty_sel,
+                    .git_ahead => Style.git_ahead_sel,
+                    .git_clean => Style.sel,
+                    .deps => Style.sel,
                     else => unreachable,
                 }
         });
@@ -338,17 +367,186 @@ fn clearScr() void {
     std.debug.print("\x1b[J", .{});
 }
 
+fn isGhostty() bool {
+    const term = std.posix.getenv("TERM") orelse "";
+    const prog = std.posix.getenv("TERM_PROGRAM") orelse "";
+    return std.mem.indexOf(u8, term, "ghostty") != null or std.mem.eql(u8, prog, "ghostty");
+}
+
+// Ghostty (and some other modern terminals) cluster graphemes by default
+// (DEC private mode 2027), so e.g. an emoji with a variation selector or a
+// ZWJ sequence takes up a different number of cells than ncurses computes
+// with wcwidth(). File names containing those then corrupt the screen.
+// While ncdu runs we switch the terminal to per-codepoint widths, which match
+// what ncurses expects, and put the mode back when we leave.
+const grapheme = struct {
+    var queried = false;
+    var restore = false; // mode was set when we started, so set it again on exit
+    var disabled = false;
+    var fd: std.posix.fd_t = -1;
+    var prev_int: c.sig_t = null;
+    var prev_term: c.sig_t = null;
+
+    fn query() void {
+        queried = true;
+        if (!isGhostty()) return;
+        fd = std.posix.open("/dev/tty", .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0) catch return;
+
+        var old: c.struct_termios = undefined;
+        if (c.tcgetattr(fd, &old) != 0) return;
+        var raw = old;
+        raw.c_lflag &= ~@as(@TypeOf(raw.c_lflag), c.ICANON | c.ECHO);
+        // read() returns after at most 0.1s without input. (poll() can't be
+        // used for this, it does not work on tty devices on macOS.)
+        raw.c_cc[c.VMIN] = 0;
+        raw.c_cc[c.VTIME] = 1;
+        _ = c.tcsetattr(fd, c.TCSANOW, &raw);
+        defer _ = c.tcsetattr(fd, c.TCSANOW, &old);
+
+        // DECRQM: is mode 2027 set? Reply: CSI ? 2027 ; Ps $ y (Ps 1 = set)
+        _ = std.posix.write(fd, "\x1b[?2027$p") catch return;
+        var buf: [64]u8 = undefined;
+        var len: usize = 0;
+        const deadline = std.time.milliTimestamp() + 500;
+        while (len < buf.len and std.time.milliTimestamp() < deadline) {
+            len += std.posix.read(fd, buf[len..]) catch break;
+            if (std.mem.indexOf(u8, buf[0..len], "$y") != null) break;
+        }
+        restore = std.mem.indexOf(u8, buf[0..len], "\x1b[?2027;1$y") != null;
+    }
+
+    // ncurses installs SIGINT/SIGTERM handlers in newterm() that clean up the
+    // terminal and exit. Chain in front of those, so that Ctrl-C also restores
+    // the mode. Must be called after newterm(): ncurses only installs its
+    // handlers if none are set yet.
+    var hooked = false;
+    fn hookSignals() void {
+        if (!restore or hooked) return;
+        hooked = true;
+        prev_int = c.signal(c.SIGINT, onSignal);
+        prev_term = c.signal(c.SIGTERM, onSignal);
+    }
+
+    fn onSignal(sig: c_int) callconv(.c) void {
+        if (disabled) _ = std.c.write(fd, "\x1b[?2027h", 8);
+        disabled = false;
+        const prev = if (sig == c.SIGINT) prev_int else prev_term;
+        if (prev != null and @intFromPtr(prev) > 1) {
+            prev.?(sig);
+        } else {
+            _ = c.signal(sig, null);
+            _ = c.raise(sig);
+        }
+    }
+
+    fn off() void {
+        if (!queried) query();
+        if (!restore or disabled) return;
+        _ = std.posix.write(fd, "\x1b[?2027l") catch {};
+        disabled = true;
+    }
+
+    fn on() void {
+        if (!disabled) return;
+        _ = std.posix.write(fd, "\x1b[?2027h") catch {};
+        disabled = false;
+    }
+};
+
+// Find a directory with Ghostty's own terminfo entry. Ghostty normally points
+// TERMINFO at it, but that gets lost under sudo and in some other contexts,
+// leaving TERM=xterm-ghostty without a matching entry in the system database.
+fn findGhosttyTerminfo(term: []const u8, buf: []u8) ?[:0]const u8 {
+    var candidates: [8][]const u8 = undefined;
+    var n: usize = 0;
+    var res_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.posix.getenv("GHOSTTY_RESOURCES_DIR")) |r| {
+        if (std.fs.path.dirname(r)) |parent| {
+            if (std.fmt.bufPrint(&res_buf, "{s}/terminfo", .{parent})) |p| {
+                candidates[n] = p;
+                n += 1;
+            } else |_| {}
+        }
+    }
+    candidates[n] = "/Applications/Ghostty.app/Contents/Resources/terminfo";
+    n += 1;
+    if (std.posix.getenv("HOME")) |h| {
+        if (std.fmt.bufPrint(&home_buf, "{s}/Applications/Ghostty.app/Contents/Resources/terminfo", .{h})) |p| {
+            candidates[n] = p;
+            n += 1;
+        } else |_| {}
+    }
+    for ([_][]const u8{ "/usr/share/terminfo", "/usr/local/share/terminfo", "/opt/homebrew/share/terminfo", "/usr/share/ghostty/terminfo" }) |d| {
+        candidates[n] = d;
+        n += 1;
+    }
+
+    for (candidates[0..n]) |dir| {
+        // Entries live in a subdirectory named after their first character,
+        // either literally (Linux) or as hex (macOS).
+        var lit_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var hex_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const lit = std.fmt.bufPrint(&lit_buf, "{s}/{c}/{s}", .{ dir, term[0], term }) catch continue;
+        const hex = std.fmt.bufPrint(&hex_buf, "{s}/{x:0>2}/{s}", .{ dir, term[0], term }) catch continue;
+        for ([_][]const u8{ lit, hex }) |ent| {
+            std.fs.cwd().access(ent, .{}) catch continue;
+            return std.fmt.bufPrintZ(buf, "{s}", .{dir}) catch null;
+        }
+    }
+    return null;
+}
+
+var screen: ?*c.SCREEN = null;
+
+fn openScreen() *c.SCREEN {
+    const out: *c.FILE, const in: *c.FILE = blk: {
+        if (main.config.nc_tty) {
+            const tty = c.fopen("/dev/tty", "r+") orelse
+                die("Error opening /dev/tty: {s}.\n", .{ c.strerror(@intFromEnum(std.posix.errno(-1))) });
+            break :blk .{ tty, tty };
+        }
+        const o = c.fdopen(1, "w") orelse die("Error opening stdout.\n", .{});
+        const i = c.fdopen(0, "r") orelse die("Error opening stdin.\n", .{});
+        break :blk .{ o, i };
+    };
+
+    if (c.newterm(null, out, in)) |s| return s;
+
+    // $TERM has no usable terminfo entry.
+    const term = std.posix.getenv("TERM") orelse "";
+    if (std.mem.indexOf(u8, term, "ghostty") != null) {
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (term.len > 0) {
+            if (findGhosttyTerminfo(term, &dir_buf)) |dir| {
+                // Also helps programs started from the 'b'-key shell.
+                _ = c.setenv("TERMINFO", dir.ptr, 1);
+                if (c.newterm(null, out, in)) |s| return s;
+            }
+        }
+        // ncurses 6.5+ ships Ghostty's entry under its unprefixed name.
+        if (c.newterm("ghostty", out, in)) |s| return s;
+    }
+    // Most terminals are close enough to xterm for ncdu's purposes.
+    for ([_][*:0]const u8{ "xterm-256color", "xterm" }) |t|
+        if (c.newterm(t, out, in)) |s| return s;
+
+    die("Error initializing ncurses: no terminfo entry found for TERM={s}.\n", .{term});
+}
+
 pub fn init() void {
     if (inited) return;
     clearScr();
-    if (main.config.nc_tty) {
-        const tty = c.fopen("/dev/tty", "r+");
-        if (tty == null) die("Error opening /dev/tty: {s}.\n", .{ c.strerror(@intFromEnum(std.posix.errno(-1))) });
-        const term = c.newterm(null, tty, tty);
-        if (term == null) die("Error initializing ncurses.\n", .{});
-        _ = c.set_term(term);
+    grapheme.off();
+    if (screen) |s| {
+        // Resuming after deinit(), e.g. from the shell: endwin() has been
+        // called and the next refresh() restores the screen.
+        _ = c.set_term(s);
     } else {
-        if (c.initscr() == null) die("Error initializing ncurses.\n", .{});
+        screen = openScreen();
+        _ = c.set_term(screen);
+        _ = c.def_prog_mode();
+        grapheme.hookSignals();
     }
     updateSize();
     _ = c.cbreak();
@@ -358,7 +556,16 @@ pub fn init() void {
 
     _ = c.start_color();
     _ = c.use_default_colors();
-    for (styles, 0..) |s, i| _ = c.init_pair(@as(i16, @intCast(i+1)), s.style().fg, s.style().bg);
+    // The color schemes use bold to get the bright variant of a color, as most
+    // terminals traditionally did. Ghostty only changes the font weight for
+    // bold (bold-is-bright = false), which leaves e.g. directories in a dark
+    // blue that is hard to read. Ask for the bright colors explicitly instead.
+    const bright = c.COLORS >= 16;
+    for (styles, 0..) |s, i| {
+        var st = s.style();
+        if (bright and st.attr & c.A_BOLD != 0 and st.fg > c.COLOR_BLACK and st.fg < 8) st.fg += 8;
+        _ = c.init_pair(@as(i16, @intCast(i+1)), st.fg, st.bg);
+    }
     _ = c.bkgd(@intCast(c.COLOR_PAIR(@intFromEnum(Style.default)+1)));
     inited = true;
 }
@@ -371,6 +578,7 @@ pub fn deinit() void {
     _ = c.erase();
     _ = c.refresh();
     _ = c.endwin();
+    grapheme.on();
     inited = false;
 }
 
@@ -620,6 +828,17 @@ pub const Box = struct {
 // Returns 0 if no key was pressed in non-blocking mode.
 // Returns -1 if it was KEY_RESIZE, requiring a redraw of the screen.
 pub fn getch(block: bool) i32 {
+    if (block and git.busy()) {
+        // Git checks are running in the background: wake up regularly so the
+        // caller can redraw the screen as their results come in.
+        c.wtimeout(c.stdscr, 100);
+        const ch = c.getch();
+        if (ch == c.KEY_RESIZE) {
+            updateSize();
+            return -1;
+        }
+        return if (ch == c.ERR) 0 else ch;
+    }
     _ = c.nodelay(c.stdscr, !block);
     // getch() has a bad tendency to not set a sensible errno when it returns ERR.
     // In non-blocking mode, we can only assume that ERR means "no input yet".

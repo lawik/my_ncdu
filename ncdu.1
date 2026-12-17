@@ -46,6 +46,8 @@
 .Op Fl \-confirm\-delete , \-no\-confirm\-delete
 .Op Fl \-delete\-command Ar command
 .Op Fl \-color Ar off | dark | dark-bg
+.Op Fl \-git , \-no\-git
+.Op Fl \-deps , \-no\-deps
 .Op Ar path
 .Nm
 .Op Fl h , \-help
@@ -399,6 +401,19 @@ color scheme that also works in terminals with a light background.
 .Pp
 The default is
 .Ar off .
+.Pp
+On terminals with at least 16 colors, the bright variants are requested
+directly rather than relying on the terminal to brighten bold text, which some
+terminals (such as Ghostty) do not do by default.
+.It Fl \-git , \-no\-git
+Enable (default) or disable git awareness in the browser, see
+.Sx GIT STATUS .
+Git status is never checked during the scan and is not available when
+browsing imported data.
+.It Fl \-deps , \-no\-deps
+Enable (default) or disable the detection of dependency, build and cache
+directories, see
+.Sx DEPENDENCY DIRECTORIES .
 .El
 .
 .Sh CONFIGURATION
@@ -517,6 +532,15 @@ you to detect if your shell is running from within
 This can be useful to avoid nesting multiple instances, although
 .Nm
 itself does not (currently) warn about or prevent this situation.
+.It D
+Review and delete the dependency, build and cache directories in the selected
+item, or in the current directory when
+.Pa /..
+is selected; see
+.Sx DEPENDENCY DIRECTORIES .
+.It G
+Re\-check the git status of repositories, see
+.Sx GIT STATUS .
 .It q
 Quit
 .El
@@ -544,6 +568,225 @@ Same file was already counted (hard link).
 .It e
 Empty directory.
 .El
+.
+.Sh GIT STATUS
+While browsing,
+.Nm
+checks the git repositories that are on screen for work that only exists
+locally.
+These checks run
+.Xr git 1
+in the background as you navigate; they are never part of the scan.
+A repository is a directory containing a
+.Pa .git
+directory or file (linked worktrees and submodules).
+.Pp
+The column in front of the name shows:
+.Bl -tag -width Ds
+.It =
+A repository where everything is committed and pushed: nothing exists only
+here.
+.It *
+Uncommitted changes to tracked files, or conflicts.
+Inside a repository, marks the entries that contain uncommitted changes.
+.It ?
+Untracked files (and nothing else uncommitted).
+Inside a repository, marks untracked entries.
+.It >
+Commits that are not on any remote: ahead of the upstream branch, or on local
+branches that were never pushed.
+A repository without remotes has all its commits marked this way.
+.It $
+Stashed changes.
+.It ...
+The status is being checked.
+.It err
+Git failed for this repository; the item info window
+.Pq Ic i
+shows why.
+.El
+.Pp
+Remotes are compared against the remote\-tracking branches as they were last
+fetched;
+.Nm
+does not access the network.
+Git is run with
+.Fl \-no\-optional\-locks ,
+so browsing does not write to repositories, and with
+.Ql core.fsmonitor
+disabled, so a repository's fsmonitor hook is not run.
+As with any tool that runs
+.Ql git status ,
+clean filters configured in a repository may still be run.
+.Pp
+The path line shows a summary for the repository that contains the current
+directory, and the item info window shows the details for a selected
+repository.
+Results are cached and checked again after a minute, when returning from the
+shell, after deleting or refreshing, or when pressing
+.Ic G .
+.Pp
+Deleting a directory that is, or contains, a git repository always asks for
+confirmation, even with
+.Fl \-no\-confirm\-delete ,
+and the confirmation shows what would be lost.
+Only repositories that are part of the scanned tree are found this way.
+Choosing
+.Dq don't ask me again
+in a confirmation that shows a git warning stops these confirmations too, for
+the rest of the session.
+.
+.Sh DEPENDENCY DIRECTORIES
+.Nm
+recognizes directories that a tool can regenerate: installed dependencies,
+build output and caches.
+Detection works on the scanned tree alone, by the name of a directory and the
+project files next to (or inside) it, so it also works on data imported from
+a JSON export (but not when browsing a binary export).
+Once a directory is recognized, nothing below it is looked at separately.
+.Pp
+When the current directory contains any, an extra column shows, for each
+directory, either which kind of dependency directory it is or the share and
+size of the dependency directories below it.
+The footer shows the total for the current directory and the item info
+window
+.Pq Ic i
+shows what a directory is and how to regenerate it.
+.Pp
+The
+.Ic D
+key lists the dependency directories in the selected item, largest first.
+Select the ones to delete with space
+.Pq Ic a No toggles all
+and press enter; the deletion is then confirmed like any other.
+Choosing
+.Dq don't ask again for deps
+there skips this confirmation for the rest of the session, including the
+warnings about git checkouts mentioned below, without affecting other
+deletions.
+Git checkouts with uncommitted changes inside them, such as a locally patched
+dependency, are pointed out in the confirmation.
+.Pp
+Recognized directories (a project file in parentheses must exist next to the
+directory):
+.Bl -tag -width Ds
+.It Elixir, Erlang, Gleam
+.Pa deps
+and
+.Pa _build
+.Pq Pa mix.exs ,
+.Pa _build
+.Pq Pa rebar.config ,
+.Pa deps
+.Pq Pa rebar.config , erlang.mk ,
+.Pa build
+.Pq Pa gleam.toml ,
+.Pa .elixir_ls ,
+.Pa .lexical ,
+.Pa .expert ,
+.Pa .erlang.mk ,
+.Pa ~/.hex/packages ,
+.Pa ~/.cache/rebar3 ,
+.Pa ~/.cache/gleam ,
+.Pa ~/.nerves/artifacts
+and
+.Pa ~/.nerves/dl .
+.It JavaScript
+.Pa node_modules ,
+.Pa bower_components ,
+.Pa .next ,
+.Pa .nuxt ,
+.Pa .svelte-kit ,
+.Pa .angular
+.Pq Pa package.json ,
+.Pa .parcel-cache ,
+.Pa .turbo ,
+.Pa .pnpm-store
+and
+.Pa ~/.npm/_cacache .
+.It Python
+Virtualenvs (any directory containing
+.Pa pyvenv.cfg ) ,
+.Pa __pycache__ ,
+.Pa .tox ,
+.Pa .nox ,
+.Pa .pixi ,
+.Pa .mypy_cache ,
+.Pa .pytest_cache ,
+.Pa .ruff_cache ,
+.Pa .hypothesis ,
+.Pa ~/.cache/pip
+and
+.Pa ~/.cache/uv .
+.It Rust, Go
+.Pa target
+.Pq Pa Cargo.toml ,
+.Pa ~/.cargo/registry ,
+.Pa vendor
+.Pq Pa go.mod .
+.It JVM
+.Pa target
+.Pq Pa pom.xml , build.sbt , project.clj , deps.edn ,
+.Pa build
+and
+.Pa .gradle
+(Gradle build files),
+.Pa ~/.gradle/caches ,
+.Pa ~/.m2/repository ,
+.Pa .bloop ,
+.Pa .metals
+and
+.Pa .cpcache .
+.It .NET
+.Pa bin
+and
+.Pa obj
+(a
+.Pa *.csproj ,
+.Pa *.fsproj
+or
+.Pa *.vbproj
+file).
+.It Others
+.Pa vendor/bundle
+(Bundler),
+.Pa vendor
+.Pq Pa composer.json ,
+.Pa .build
+.Pq Pa Package.swift ,
+.Pa Pods
+.Pq Pa Podfile ,
+.Pa DerivedData ,
+.Pa dist-newstyle ,
+.Pa .stack-work ,
+.Pa _build
+.Pq Pa dune-project ,
+.Pa _opam ,
+.Pa .zig-cache ,
+.Pa zig-cache ,
+.Pa zig-out
+.Pq Pa build.zig ,
+.Pa .dart_tool
+and
+.Pa build
+.Pq Pa pubspec.yaml ,
+.Pa elm-stuff ,
+.Pa .terraform ,
+.Pa .direnv
+and CMake build directories (containing
+.Pa CMakeCache.txt ) .
+.El
+.Pp
+Some are recognized but not selected for deletion by default, because they
+are often committed or not simply regenerated: Go
+.Pa vendor
+directories, CMake build directories, globally installed npm packages
+.Pq Pa lib/node_modules
+and the virtualenvs of installed tools (in a
+.Pa venvs
+or
+.Pa tools
+directory, as used by pipx and uv).
 .
 .Sh EXAMPLES
 To scan and browse the directory you're currently in, all you need is a simple:
