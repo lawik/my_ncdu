@@ -60,6 +60,7 @@ pub fn statAt(parent: std.fs.Dir, name: [:0]const u8, follow: bool, symlink: ?*b
     }
     if (symlink) |s| s.* = std.c.S.ISLNK(stat.mode);
     return sink.Stat{
+        .dataless = if (comptime @import("builtin").os.tag.isDarwin()) stat.flags & SF_DATALESS != 0 else false,
         .etype =
             if (std.c.S.ISDIR(stat.mode)) .dir
             else if (stat.nlink > 1) .link
@@ -85,6 +86,19 @@ pub fn statAt(parent: std.fs.Dir, name: [:0]const u8, follow: bool, symlink: ?*b
     };
 }
 
+
+const SF_DATALESS = 0x40000000; // <sys/stat.h>
+
+// Cloud storage on macOS: iCloud Drive and the File Provider folders of
+// Dropbox, Google Drive, OneDrive and others live in ~/Library. Listing them
+// can make the system fetch listings from the network, which is slow, and
+// placeholders ("dataless" directories) take no space on disk anyway.
+fn isCloudDir(parent: []const u8, name: []const u8, stat: *const sink.Stat) bool {
+    if (comptime !@import("builtin").os.tag.isDarwin()) return false;
+    if (stat.dataless) return true;
+    return std.mem.eql(u8, std.fs.path.basename(parent), "Library")
+        and (std.mem.eql(u8, name, "Mobile Documents") or std.mem.eql(u8, name, "CloudStorage"));
+}
 
 fn isCacheDir(dir: std.fs.Dir) bool {
     const sig = "Signature: 8a477f597d28d172789f06886806bc55";
@@ -235,6 +249,11 @@ const Thread = struct {
         }
 
         if (excluded == true) {
+            dir.sink.addSpecial(t.sink, name, .pattern);
+            return;
+        }
+
+        if (main.config.exclude_cloud and isCloudDir(dir.sink.name, name, &stat)) {
             dir.sink.addSpecial(t.sink, name, .pattern);
             return;
         }

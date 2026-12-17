@@ -62,6 +62,9 @@ pub const Stat = struct {
     ino: u64 = 0,
     nlink: u31 = 0,
     ext: model.Ext = .{},
+    // A cloud placeholder (macOS "dataless" file or directory): the contents
+    // are not on disk and reading them makes the system download them.
+    dataless: bool = false,
 };
 
 

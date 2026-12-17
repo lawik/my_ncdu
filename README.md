@@ -22,6 +22,10 @@ SPDX-License-Identifier: MIT
 >   JVM, .NET, Swift, ...) from the scanned tree. A column shows how much of
 >   each directory is deps, and `D` lists them for review and deletion. See
 >   `DEPENDENCY DIRECTORIES` in `ncdu.1` and `--no-deps`.
+> - **Cloud storage (macOS):** iCloud Drive, `~/Library/CloudStorage` (File
+>   Provider folders of Dropbox, Google Drive, OneDrive, ...) and cloud
+>   placeholders are not scanned by default, as listing them can be very slow.
+>   Use `--include-cloud` to scan them.
 > - On macOS, links against Homebrew's ncurses when installed
 >   (`-Dncurses-prefix=...` to override).
 

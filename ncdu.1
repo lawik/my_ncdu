@@ -20,6 +20,7 @@
 .Op Fl \-include\-caches , \-exclude\-caches
 .Op Fl L , \-follow\-symlinks , \-no\-follow\-symlinks
 .Op Fl \-include\-kernfs , \-exclude\-kernfs
+.Op Fl \-include\-cloud , \-exclude\-cloud
 .Op Fl t , \-threads Ar num
 .Op Fl c , \-compress , \-no\-compress
 .Op Fl \-compress\-level Ar num
@@ -183,6 +184,19 @@ The exact counting behavior of this flag is subject to change in the future.
 .Pp
 The complete list of currently known pseudo filesystems is: binfmt, bpf, cgroup,
 cgroup2, debug, devpts, proc, pstore, security, selinux, sys, trace.
+.It Fl \-include\-cloud , \-exclude\-cloud
+(macOS only) Include or exclude (default) cloud storage folders: iCloud Drive
+.Pq Pa ~/Library/Mobile Documents ,
+the File Provider folders of Dropbox, Google Drive, OneDrive and others
+.Pq Pa ~/Library/CloudStorage ,
+and cloud placeholders anywhere else (directories whose contents are not
+downloaded, such as evicted iCloud Desktop and Documents folders).
+Listing these can make the system fetch data from the network, which makes
+scanning slow, and placeholders do not take up disk space.
+Excluded folders are still displayed, but their contents are not scanned.
+Scanning such a folder directly, by giving it as
+.Ar path ,
+is not affected.
 .It Fl t , \-threads Ar num
 Number of threads to use when scanning the filesystem, defaults to 1.
 .Pp
@@ -555,7 +569,11 @@ An error occurred while reading this directory.
 An error occurred while reading a subdirectory, so the indicated size may not
 be correct.
 .It <
-File or directory is excluded from the statistics by using exclude patterns.
+File or directory is excluded from the statistics by using exclude patterns,
+or because it is a cache directory or a cloud storage folder (see
+.Fl \-exclude\-caches
+and
+.Fl \-include\-cloud ) .
 .It >
 Directory is on another filesystem.
 .It ^

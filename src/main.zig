@@ -84,6 +84,7 @@ pub const config = struct {
     pub var follow_symlinks: bool = false;
     pub var exclude_caches: bool = false;
     pub var exclude_kernfs: bool = false;
+    pub var exclude_cloud: bool = @import("builtin").os.tag.isDarwin();
     pub var threads: usize = 1;
     pub var complevel: u8 = 4;
     pub var compress: bool = false;
@@ -297,6 +298,8 @@ fn argConfig(args: *Args, opt: Args.Option, infile: bool) !void {
         readExcludeFile(arg) catch |e| try args.die("Error reading excludes from {s}: {s}.\n", .{ arg, ui.errorString(e) });
     } else if (opt.is("--exclude-caches")) config.exclude_caches = true
     else if (opt.is("--include-caches")) config.exclude_caches = false
+    else if (opt.is("--exclude-cloud")) config.exclude_cloud = true
+    else if (opt.is("--include-cloud")) config.exclude_cloud = false
     else if (opt.is("--exclude-kernfs")) config.exclude_kernfs = true
     else if (opt.is("--include-kernfs")) config.exclude_kernfs = false
     else if (opt.is("-c") or opt.is("--compress")) config.compress = true
@@ -405,6 +408,7 @@ fn help() noreturn {
     \\  --exclude-caches           Exclude directories containing CACHEDIR.TAG
     \\  -L, --follow-symlinks      Follow symbolic links (excluding directories)
     \\  --exclude-kernfs           Exclude Linux pseudo filesystems (procfs,sysfs,cgroup,...)
+    \\  --include-cloud            Scan iCloud Drive and other cloud storage folders (macOS)
     \\  -t NUM                     Scan with NUM threads
     \\
     \\Export options:
