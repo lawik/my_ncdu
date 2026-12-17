@@ -3,6 +3,16 @@
 
 const std = @import("std");
 
+fn homebrewNcurses() ?[]const u8 {
+    for ([_][]const u8{ "/opt/homebrew/opt/ncurses", "/usr/local/opt/ncurses" }) |p| {
+        var dir = std.fs.openDirAbsolute(p, .{}) catch continue;
+        defer dir.close();
+        dir.access("include/curses.h", .{}) catch continue;
+        return p;
+    }
+    return null;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -17,7 +27,15 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .link_libc = true,
     });
-    main_mod.linkSystemLibrary("ncursesw", .{});
+    // macOS ships an ncurses from 2008, prefer Homebrew's when it is installed.
+    const ncurses_prefix = b.option([]const u8, "ncurses-prefix", "Prefix of the ncurses to link with (default on macOS: Homebrew's, if installed)") orelse
+        if (target.result.os.tag.isDarwin()) homebrewNcurses() else null;
+    if (ncurses_prefix) |p| {
+        main_mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ p, "include" }) });
+        main_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ p, "lib" }) });
+        main_mod.addCMacro("_DARWIN_C_SOURCE", "1");
+        main_mod.linkSystemLibrary("ncursesw", .{ .use_pkg_config = .no });
+    } else main_mod.linkSystemLibrary("ncursesw", .{});
     main_mod.linkSystemLibrary("zstd", .{});
 
     const exe = b.addExecutable(.{
