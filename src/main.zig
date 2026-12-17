@@ -86,6 +86,7 @@ pub const config = struct {
     pub var exclude_kernfs: bool = false;
     pub var exclude_cloud: bool = @import("builtin").os.tag.isDarwin();
     pub var threads: usize = 1;
+    pub var threads_given: bool = false;
     pub var complevel: u8 = 4;
     pub var compress: bool = false;
     pub var export_block_size: ?usize = null;
@@ -332,6 +333,7 @@ fn argConfig(args: *Args, opt: Args.Option, infile: bool) !void {
     } else if (opt.is("-t") or opt.is("--threads")) {
         const val = try args.arg();
         config.threads = std.fmt.parseInt(u8, val, 10) catch try args.die("Invalid number of --threads: {s}.\n", .{val});
+        config.threads_given = true;
     } else return error.UnknownOption;
 }
 
@@ -409,7 +411,7 @@ fn help() noreturn {
     \\  -L, --follow-symlinks      Follow symbolic links (excluding directories)
     \\  --exclude-kernfs           Exclude Linux pseudo filesystems (procfs,sysfs,cgroup,...)
     \\  --include-cloud            Scan iCloud Drive and other cloud storage folders (macOS)
-    \\  -t NUM                     Scan with NUM threads
+    \\  -t NUM                     Scan with NUM threads (default: 1, macOS: performance cores)
     \\
     \\Export options:
     \\  -c, --compress             Use Zstandard compression with `-o`
@@ -449,6 +451,20 @@ fn help() noreturn {
     std.process.exit(0);
 }
 
+
+// Scanning is mostly time spent in the kernel. On macOS with APFS it scales
+// well up to the number of performance cores, beyond that (efficiency cores,
+// more threads) contention makes it slower again.
+fn defaultThreads() usize {
+    if (comptime !@import("builtin").os.tag.isDarwin()) return 1;
+    for ([_][*:0]const u8{ "hw.perflevel0.physicalcpu", "hw.physicalcpu" }) |name| {
+        var n: c_int = 0;
+        var len: usize = @sizeOf(c_int);
+        if (std.c.sysctlbyname(name, &n, &len, null, 0) == 0 and n > 0)
+            return @intCast(@min(n, 8));
+    }
+    return 4;
+}
 
 fn readExcludeFile(path: [:0]const u8) !void {
     const f = try std.fs.cwd().openFileZ(path, .{});
@@ -547,6 +563,9 @@ pub fn main() void {
     }
 
     if (config.threads == 0) config.threads = std.Thread.getCpuCount() catch 1;
+    // JSON export keeps the whole tree in memory when multi-threaded, so leave
+    // that single-threaded unless asked otherwise.
+    if (!config.threads_given and export_json == null) config.threads = defaultThreads();
 
     if (@import("builtin").os.tag != .linux and config.exclude_kernfs)
         ui.die("The --exclude-kernfs flag is currently only supported on Linux.\n", .{});

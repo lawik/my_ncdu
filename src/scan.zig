@@ -8,6 +8,11 @@ const model = @import("model.zig");
 const sink = @import("sink.zig");
 const ui = @import("ui.zig");
 const exclude = @import("exclude.zig");
+const bulkdir = @import("bulkdir.zig");
+
+// On macOS, directories are read with getattrlistbulk(2): entries come with
+// their attributes, saving a stat() per entry. Elsewhere readdir() + stat().
+const use_bulk = @import("builtin").os.tag.isDarwin();
 const c = @import("c.zig").c;
 
 
@@ -171,7 +176,7 @@ const Dir = struct {
     fd: std.fs.Dir,
     dev: u64,
     pat: exclude.Patterns,
-    it: std.fs.Dir.Iterator,
+    it: if (use_bulk) bulkdir.Lister else std.fs.Dir.Iterator,
     sink: *sink.Dir,
 
     fn create(fd: std.fs.Dir, dev: u64, pat: exclude.Patterns, s: *sink.Dir) *Dir {
@@ -181,12 +186,20 @@ const Dir = struct {
             .dev = dev,
             .pat = pat,
             .sink = s,
-            .it = fd.iterate(),
+            .it = if (use_bulk) .{} else fd.iterate(),
         };
         return d;
     }
 
+    // The next entry, with its attributes if they came along for free.
+    fn next(d: *Dir) !?bulkdir.Entry {
+        if (use_bulk) return d.it.next(main.allocator, d.fd.fd);
+        const e = try d.it.next() orelse return null;
+        return .{ .name = undefined, .stat = null, .symlink = false, .generic_name = e.name };
+    }
+
     fn destroy(d: *Dir, t: *Thread) void {
+        if (use_bulk) d.it.deinit(main.allocator);
         d.pat.deinit();
         d.fd.close();
         d.sink.unref(t.sink);
@@ -201,8 +214,11 @@ const Thread = struct {
     stack: std.ArrayListUnmanaged(*Dir) = .empty,
     thread: std.Thread = undefined,
     namebuf: [4096]u8 = undefined,
+    // Thread 0 also runs the UI. Polling it for every entry costs a system call
+    // each time (keyboard input), so only do that every few milliseconds.
+    ui_timer: ?std.time.Timer = null,
 
-    fn scanOne(t: *Thread, dir: *Dir, name_: []const u8) void {
+    fn scanOne(t: *Thread, dir: *Dir, name_: []const u8, prestat: ?sink.Stat, presymlink: bool) void {
         if (name_.len > t.namebuf.len - 1) {
             dir.sink.addSpecial(t.sink, name_, .err);
             return;
@@ -218,8 +234,8 @@ const Thread = struct {
             return;
         }
 
-        var symlink: bool = undefined;
-        var stat = statAt(dir.fd, name, false, &symlink) catch {
+        var symlink: bool = presymlink;
+        var stat = prestat orelse statAt(dir.fd, name, false, &symlink) catch {
             dir.sink.addSpecial(t.sink, name, .err);
             return;
         };
@@ -287,6 +303,14 @@ const Thread = struct {
             t.stack.append(main.allocator, ndir) catch unreachable;
     }
 
+    fn pollUi(t: *Thread) void {
+        if (t.ui_timer) |*tm| {
+            if (tm.read() < 5 * std.time.ns_per_ms) return;
+            tm.reset();
+        } else t.ui_timer = std.time.Timer.start() catch null;
+        main.handleEvent(false, false);
+    }
+
     fn run(t: *Thread) void {
         defer t.stack.deinit(main.allocator);
         while (t.state.waitPop()) |dir| {
@@ -296,13 +320,13 @@ const Thread = struct {
                 const d = t.stack.items[t.stack.items.len - 1];
 
                 t.sink.setDir(d.sink);
-                if (t.thread_num == 0) main.handleEvent(false, false);
+                if (t.thread_num == 0) t.pollUi();
 
-                const entry = d.it.next() catch blk: {
-                    dir.sink.setReadError(t.sink);
+                const entry = d.next() catch blk: {
+                    d.sink.setReadError(t.sink);
                     break :blk null;
                 };
-                if (entry) |e| t.scanOne(d, e.name)
+                if (entry) |e| t.scanOne(d, if (use_bulk) e.name else e.generic_name, e.stat, e.symlink)
                 else {
                     t.sink.setDir(null);
                     t.stack.pop().?.destroy(t);

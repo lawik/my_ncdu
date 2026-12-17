@@ -199,6 +199,10 @@ Scanning such a folder directly, by giving it as
 is not affected.
 .It Fl t , \-threads Ar num
 Number of threads to use when scanning the filesystem, defaults to 1.
+On macOS the default is the number of performance cores (at most 8), except
+when exporting to JSON with
+.Fl o .
+A value of 0 uses all CPUs.
 .Pp
 In single-threaded mode, the JSON export (see
 .Fl o )

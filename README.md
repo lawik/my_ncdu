@@ -26,6 +26,10 @@ SPDX-License-Identifier: MIT
 >   Provider folders of Dropbox, Google Drive, OneDrive, ...) and cloud
 >   placeholders are not scanned by default, as listing them can be very slow.
 >   Use `--include-cloud` to scan them.
+> - **Faster scanning on macOS:** directories are read with
+>   `getattrlistbulk(2)`, which returns entries with their attributes in bulk
+>   instead of a `stat()` per entry, and scanning uses one thread per
+>   performance core by default (`-t` to override).
 > - On macOS, links against Homebrew's ncurses when installed
 >   (`-Dncurses-prefix=...` to override).
 

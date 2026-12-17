@@ -18,6 +18,9 @@ pub const c = @cImport({
     if (@import("builtin").os.tag == .linux) {
         @cInclude("sys/vfs.h"); // statfs()
     }
+    if (@import("builtin").os.tag.isDarwin()) {
+        @cInclude("sys/attr.h"); // getattrlistbulk()
+    }
     @cInclude("curses.h");
     @cInclude("zstd.h");
 });
